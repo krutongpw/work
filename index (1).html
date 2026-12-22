@@ -1,0 +1,1367 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>ระบบส่งงานวิชาคณิตศาสตร์</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.min.js"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        body { font-family: 'Sarabun', sans-serif; }
+        .loading-overlay { background: rgba(255,255,255,0.7); backdrop-filter: blur(5px); z-index: 50; }
+        ::-webkit-scrollbar { width: 8px; }
+        ::-webkit-scrollbar-track { background: #f1f5f9; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+        .btn-3d { transition: all 0.1s; box-shadow: 0px 4px 0px 0px rgba(0,0,0,0.1); }
+        .btn-3d:active { transform: translateY(2px); box-shadow: 0px 1px 0px 0px rgba(0,0,0,0.1); }
+        .btn-3d:disabled { opacity: .6; cursor: not-allowed; }
+        html, body { overflow-x: hidden; -webkit-text-size-adjust: 100%; }
+        body { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
+        .btn-3d { min-height: 40px; touch-action: manipulation; }
+        /* มือถือ: ฟอนต์ 16px ป้องกัน iOS ซูมอัตโนมัติเวลาแตะช่องกรอก */
+        @media (max-width: 767px) {
+            input, select, textarea { font-size: 16px !important; }
+        }
+        .card-pastel { background: rgba(255,255,255,0.9); backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,0.5); }
+    </style>
+</head>
+<body class="bg-gradient-to-br from-indigo-50 via-purple-50 to-pink-50 min-h-screen text-gray-700">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        // *** ใส่ URL Web App ของคุณที่นี่ ***
+        const GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwdMzkH0sGQ1keuG9ZOrpwfXdFj94lB0b6I6uQB-_6kPmxIm1dzLOgtSKpORK2UJjYKtw/exec";
+
+        // รหัสผ่านครู (เก็บในหน่วยความจำหลังล็อกอิน) ใช้แนบกับทุกคำสั่งฝั่งครู
+        let authToken = '';
+
+        // --- Utility Functions ---
+        const api = async (action, data = {}) => {
+            try {
+                // ส่งเป็น text/plain (ไม่ตั้ง header) เพื่อเลี่ยง CORS preflight ของ Apps Script
+                const response = await fetch(GOOGLE_SCRIPT_URL, {
+                    method: 'POST',
+                    body: JSON.stringify({ ...data, action, auth: authToken })
+                });
+                return await response.json();
+            } catch (error) {
+                console.error("API Error:", error);
+                return { status: 'error', message: 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้ หรือ URL ผิดพลาด' };
+            }
+        };
+
+        const fileToBase64 = (file) => new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.readAsDataURL(file);
+            reader.onload = () => resolve(reader.result.split(',')[1]);
+            reader.onerror = error => reject(error);
+        });
+
+        const newId = () => (window.crypto && crypto.randomUUID)
+            ? crypto.randomUUID()
+            : 'id' + Date.now() + Math.random().toString(16).slice(2);
+
+        // --- Large File Upload Logic (Chunking) ---
+        // CHUNK_SIZE ต้องหารด้วย 3 ลงตัว เพื่อให้ Base64 ของแต่ละท่อนไม่มี "=" คั่นกลาง
+        // (ถ้าไม่ลงตัว ตอน merge ฝั่งเซิร์ฟเวอร์จะถอดรหัสไฟล์ผิดพลาด)
+        const uploadFileLegacy = async (file, onProgress) => {
+            const CHUNK_SIZE = 3 * 512 * 1024; // 1.5MB
+            const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+            const uploadId = newId();
+
+            for (let i = 0; i < totalChunks; i++) {
+                const start = i * CHUNK_SIZE;
+                const end = Math.min(start + CHUNK_SIZE, file.size);
+                const chunkBase64 = await fileToBase64(file.slice(start, end));
+
+                const res = await api('uploadChunk', { uploadId, index: i, base64: chunkBase64 });
+                if (res.status !== 'success') throw new Error("Upload Failed at chunk " + i + (res.message ? ': ' + res.message : ''));
+                if (onProgress) onProgress(Math.round(((i + 1) / totalChunks) * 100));
+            }
+
+            const mergeRes = await api('mergeChunks', {
+                uploadId, fileName: file.name,
+                mimeType: file.type || 'application/octet-stream',
+                totalChunks
+            });
+            if (mergeRes.status === 'success') return mergeRes.fileUrl;
+            throw new Error(mergeRes.message);
+        };
+
+        // --- Direct Resumable Upload (ไฟล์ใหญ่: ส่งตรงจากเบราว์เซอร์ไป Google Drive ไม่ผ่านหน่วยความจำของ Apps Script) ---
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+        const putChunk = (url, blob, start, end, total) => new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('PUT', url);
+            xhr.setRequestHeader('Content-Range', `bytes ${start}-${end - 1}/${total}`);
+            xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText });
+            xhr.onerror = () => reject(new Error('Network error'));
+            xhr.send(blob);
+        });
+
+        const uploadDirect = async (file, onProgress) => {
+            const init = await api('initUpload', {
+                fileName: file.name,
+                mimeType: file.type || 'application/octet-stream',
+                size: file.size,
+                origin: window.location.origin
+            });
+            if (init.status !== 'success') throw new Error(init.message || 'เริ่มอัปโหลดไม่สำเร็จ');
+
+            const CHUNK = 8 * 1024 * 1024; // ต้องเป็นพหุคูณของ 256KB
+            let start = 0, fileId = null;
+            while (start < file.size && !fileId) {
+                const end = Math.min(start + CHUNK, file.size);
+                const blob = file.slice(start, end);
+                let res = null;
+                for (let attempt = 0; attempt < 3; attempt++) {
+                    try { res = await putChunk(init.uploadUrl, blob, start, end, file.size); break; }
+                    catch (e) { if (attempt === 2) throw e; await sleep(1500 * (attempt + 1)); }
+                }
+                if (res.status === 200 || res.status === 201) {
+                    fileId = JSON.parse(res.text).id;
+                } else if (res.status !== 308) {
+                    throw new Error('Drive upload error ' + res.status);
+                }
+                start = end;
+                if (onProgress) onProgress(Math.round((start / file.size) * 100));
+            }
+            if (!fileId) throw new Error('อัปโหลดไม่สมบูรณ์');
+
+            const fin = await api('finishUpload', { fileId });
+            if (fin.status !== 'success') throw new Error(fin.message || 'finish failed');
+            return fin.fileUrl;
+        };
+
+        // ใช้วิธีส่งตรงก่อน หากใช้ไม่ได้ (เช่น ติด CORS) จะถอยไปใช้วิธีแบ่ง chunk เดิม
+        const uploadFileInChunks = async (file, onProgress) => {
+            if (file.size > 0) {
+                try {
+                    return await uploadDirect(file, onProgress);
+                } catch (err) {
+                    console.warn('Direct upload failed, fallback to legacy:', err);
+                    if (onProgress) onProgress(0);
+                }
+            }
+            return uploadFileLegacy(file, onProgress);
+        };
+
+        // --- Components ---
+        const Loading = () => (
+            <div className="fixed inset-0 loading-overlay flex items-center justify-center">
+                <div className="flex flex-col items-center">
+                    <div className="animate-spin rounded-full h-16 w-16 border-t-4 border-b-4 border-purple-500 mb-4"></div>
+                    <div className="text-purple-600 font-bold animate-pulse">กำลังโหลดข้อมูล...</div>
+                </div>
+            </div>
+        );
+
+        const UploadProgress = ({ percent }) => (
+            <div className="fixed inset-0 loading-overlay flex items-center justify-center z-50">
+                <div className="bg-white p-6 rounded-3xl shadow-2xl w-80 text-center border border-purple-100">
+                    <div className="mb-4 text-purple-600 font-bold text-xl">กำลังอัปโหลดไฟล์...</div>
+                    <div className="w-full bg-gray-200 rounded-full h-4 mb-2 overflow-hidden">
+                        <div className="bg-purple-500 h-4 rounded-full transition-all duration-300" style={{ width: `${percent}%` }}></div>
+                    </div>
+                    <div className="text-gray-500 font-bold">{percent}%</div>
+                    <div className="text-xs text-gray-400 mt-2">กรุณาอย่าปิดหน้าต่าง</div>
+                </div>
+            </div>
+        );
+
+        const Button = ({ children, onClick, color = "blue", className = "", type = "button", title = "", disabled = false }) => {
+            const colors = {
+                blue: "bg-blue-400 hover:bg-blue-500 text-white border-b-blue-600",
+                green: "bg-green-400 hover:bg-green-500 text-white border-b-green-600",
+                red: "bg-red-400 hover:bg-red-500 text-white border-b-red-600",
+                yellow: "bg-yellow-400 hover:bg-yellow-500 text-white border-b-yellow-600",
+                purple: "bg-purple-400 hover:bg-purple-500 text-white border-b-purple-600",
+                gray: "bg-gray-400 hover:bg-gray-500 text-white border-b-gray-600",
+                orange: "bg-orange-400 hover:bg-orange-500 text-white border-b-orange-600",
+            };
+            return (
+                <button type={type} onClick={onClick} title={title} disabled={disabled}
+                    className={`btn-3d px-4 py-2 rounded-xl font-bold border-b-4 ${colors[color]} ${className}`}>
+                    {children}
+                </button>
+            );
+        };
+
+        // 1. Login Page
+        const Login = ({ onLogin }) => {
+            const [role, setRole] = React.useState('student');
+            const [studentId, setStudentId] = React.useState('');
+            const [password, setPassword] = React.useState('');
+            const [loading, setLoading] = React.useState(false);
+            const [error, setError] = React.useState('');
+
+            const handleSubmit = async (e) => {
+                e.preventDefault();
+                if (loading) return;
+                setLoading(true);
+                setError('');
+                const payload = role === 'teacher' ? { role, password } : { role, studentId: studentId.trim() };
+                const res = await api('login', payload);
+                setLoading(false);
+                if (res && res.status && res.status.startsWith('success')) {
+                    if (role === 'teacher') authToken = password;
+                    onLogin(res);
+                } else {
+                    setError((res && res.message) ? res.message : 'เข้าสู่ระบบล้มเหลว');
+                }
+            };
+
+            return (
+                <div className="flex items-center justify-center p-4" style={{ minHeight: '100dvh' }}>
+                    <div className="card-pastel p-5 md:p-8 rounded-3xl shadow-xl w-full max-w-md">
+                        <div className="text-center mb-6">
+                            <div className="w-20 h-20 bg-gradient-to-tr from-purple-400 to-pink-400 rounded-full mx-auto flex items-center justify-center mb-4 shadow-lg">
+                                <i className="fas fa-calculator text-3xl text-white"></i>
+                            </div>
+                            <h2 className="text-2xl md:text-3xl font-bold text-gray-800">Mathematics</h2>
+                            <p className="text-gray-500">ระบบส่งงานออนไลน์</p>
+                        </div>
+
+                        <div className="flex bg-gray-100 p-1 rounded-xl mb-6">
+                            <button type="button" className={`flex-1 py-2 rounded-lg font-bold transition-all ${role === 'student' ? 'bg-white shadow text-purple-600' : 'text-gray-400'}`} onClick={() => setRole('student')}>นักเรียน</button>
+                            <button type="button" className={`flex-1 py-2 rounded-lg font-bold transition-all ${role === 'teacher' ? 'bg-white shadow text-purple-600' : 'text-gray-400'}`} onClick={() => setRole('teacher')}>คุณครู</button>
+                        </div>
+
+                        {error && <div className="bg-red-100 border-l-4 border-red-400 text-red-700 p-3 rounded mb-4 text-sm">{error}</div>}
+
+                        <form onSubmit={handleSubmit}>
+                            {role === 'student' ? (
+                                <div className="mb-6">
+                                    <label className="block text-gray-600 mb-2 font-medium">รหัสประจำตัวนักเรียน</label>
+                                    <input type="text" className="w-full p-3 border-2 border-gray-200 rounded-xl focus:outline-none focus:border-purple-400 transition-colors bg-gray-50"
+                                        placeholder="เช่น 1234" value={studentId} onChange={e => setStudentId(e.target.value)} required />
+                                </div>
+                            ) : (
+                                <div className="mb-6">
+                                    <label className="block text-gray-600 mb-2 font-medium">รหัสผ่าน</label>
+                                    <input type="password" className="w-full p-3 border-2 border-gray-200 rounded-xl focus:outline-none focus:border-purple-400 transition-colors bg-gray-50"
+                                        placeholder="Enter Password" value={password} onChange={e => setPassword(e.target.value)} required />
+                                </div>
+                            )}
+                            <Button type="submit" color="purple" disabled={loading} className="w-full py-3 text-lg">
+                                {loading ? 'Checking...' : 'เข้าสู่ระบบ'}
+                            </Button>
+                        </form>
+                    </div>
+                </div>
+            );
+        };
+
+        // 2. Student Dashboard (ของเดิมไม่มี ทำให้นักเรียนล็อกอินแล้วหน้าจอพัง)
+        const StudentDashboard = ({ user, onLogout }) => {
+            const [loading, setLoading] = React.useState(false);
+            const [isUploading, setIsUploading] = React.useState(false);
+            const [uploadProgress, setUploadProgress] = React.useState(0);
+            const [assignments, setAssignments] = React.useState([]);
+            const [history, setHistory] = React.useState([]);
+            const [openId, setOpenId] = React.useState(null);
+            const [form, setForm] = React.useState({ description: '', linkUrl: '' });
+            const [file, setFile] = React.useState(null);
+            const [filter, setFilter] = React.useState('all');
+
+            const load = async () => {
+                setLoading(true);
+                const [a, h] = await Promise.all([
+                    api('getAssignments', { studentClass: String(user.room) }),
+                    api('getSubmittedHistory', { studentId: String(user.studentId) })
+                ]);
+                setAssignments(Array.isArray(a) ? a : []);
+                setHistory(Array.isArray(h) ? h : []);
+                setLoading(false);
+            };
+            React.useEffect(() => { load(); }, []);
+
+            const subOf = (id) => history.find(s => s.assignmentId === id);
+
+            const openForm = (id) => {
+                setOpenId(id); setForm({ description: '', linkUrl: '' }); setFile(null);
+            };
+
+            const handleSubmit = async (e, a) => {
+                e.preventDefault();
+                if (!file && !form.linkUrl.trim()) return alert('กรุณาแนบไฟล์ หรือใส่ลิงก์งานอย่างน้อย 1 อย่าง');
+                let fileUrl = form.linkUrl.trim();
+                if (file) {
+                    try {
+                        setIsUploading(true);
+                        fileUrl = await uploadFileInChunks(file, setUploadProgress);
+                    } catch (err) {
+                        return alert('อัปโหลดไม่สำเร็จ: ' + err.message);
+                    } finally {
+                        setIsUploading(false); setUploadProgress(0);
+                    }
+                }
+                setLoading(true);
+                const res = await api('submitAssignment', {
+                    assignmentId: a.assignmentId, studentId: String(user.studentId), studentName: user.name,
+                    subject: a.subject, fileUrl, description: form.description
+                });
+                if (res.status !== 'success') alert(res.message || 'ส่งงานไม่สำเร็จ');
+                setOpenId(null); setFile(null);
+                await load();
+            };
+
+            const isRedo = (s) => !!s && s.status === 'ให้ส่งใหม่';
+            const redoCount = assignments.filter(a => isRedo(subOf(a.assignmentId))).length;
+
+            const list = assignments.filter(a => {
+                const s = subOf(a.assignmentId);
+                if (filter === 'todo') return !s || isRedo(s);
+                if (filter === 'done') return !!s && !isRedo(s);
+                return true;
+            });
+
+            return (
+                <div className="min-h-screen">
+                    {loading && <Loading />}
+                    {isUploading && <UploadProgress percent={uploadProgress} />}
+
+                    <div className="bg-white/80 backdrop-blur-md shadow-md p-4 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-40">
+                        <div className="flex items-center gap-3">
+                            <div className="w-12 h-12 bg-gradient-to-tr from-purple-400 to-pink-400 rounded-full flex items-center justify-center text-white shadow">
+                                <i className="fas fa-user-graduate"></i>
+                            </div>
+                            <div>
+                                <div className="font-bold text-gray-800">{user.name}</div>
+                                <div className="text-xs text-gray-500">รหัส {user.studentId} · ห้อง {user.room}</div>
+                            </div>
+                        </div>
+                        <div className="flex gap-2">
+                            <Button color="blue" onClick={load} className="text-sm"><i className="fas fa-sync-alt mr-1"></i> รีเฟรช</Button>
+                            <Button color="red" onClick={onLogout} className="text-sm"><i className="fas fa-sign-out-alt mr-1"></i> ออก</Button>
+                        </div>
+                    </div>
+
+                    <div className="max-w-4xl mx-auto p-4 space-y-4">
+                        <div className="flex items-center justify-between flex-wrap gap-2">
+                            <h2 className="text-2xl font-bold text-gray-800">งานของฉัน</h2>
+                            <div className="flex bg-white p-1 rounded-xl shadow-sm">
+                                {[['all', 'ทั้งหมด'], ['todo', 'ยังไม่ส่ง'], ['done', 'ส่งแล้ว']].map(([k, l]) => (
+                                    <button key={k} onClick={() => setFilter(k)} className={`px-3 py-1 rounded-lg text-sm font-bold ${filter === k ? 'bg-purple-500 text-white' : 'text-gray-500'}`}>{l}</button>
+                                ))}
+                            </div>
+                        </div>
+
+                        {redoCount > 0 && (
+                            <div className="bg-orange-100 border-l-4 border-orange-400 text-orange-700 p-4 rounded-xl font-bold">
+                                <i className="fas fa-exclamation-triangle mr-2"></i>ครูให้ส่งใหม่ {redoCount} งาน กรุณาตรวจสอบและส่งอีกครั้ง
+                            </div>
+                        )}
+
+                        {list.length === 0 && !loading && (
+                            <div className="card-pastel p-5 md:p-8 rounded-3xl text-center text-gray-400">ไม่มีงานในหมวดนี้</div>
+                        )}
+
+                        {list.map(a => {
+                            const s = subOf(a.assignmentId);
+                            const redo = isRedo(s);
+                            const canSubmit = !s || redo;
+                            return (
+                                <div key={a.assignmentId} className="card-pastel p-5 rounded-3xl shadow-lg">
+                                    <div className="flex justify-between items-start gap-3 flex-wrap">
+                                        <div>
+                                            <span className="text-xs bg-pink-100 text-pink-600 px-2 py-1 rounded-full font-bold">{a.subject}</span>
+                                            <h3 className="text-lg font-bold text-gray-800 mt-2">{a.title}</h3>
+                                        </div>
+                                        {!s && <span className="px-3 py-1 rounded-full text-xs font-bold bg-red-100 text-red-600">ยังไม่ส่ง</span>}
+                                        {s && s.status === 'ตรวจแล้ว' && <span className="px-3 py-1 rounded-full text-xs font-bold bg-green-200 text-green-700">ตรวจแล้ว</span>}
+                                        {s && s.status === 'รอตรวจ' && <span className="px-3 py-1 rounded-full text-xs font-bold bg-yellow-200 text-yellow-700">รอตรวจ</span>}
+                                        {redo && <span className="px-3 py-1 rounded-full text-xs font-bold bg-orange-200 text-orange-700"><i className="fas fa-redo mr-1"></i>ครูให้ส่งใหม่</span>}
+                                    </div>
+
+                                    {a.description && <p className="text-gray-600 mt-2 whitespace-pre-line">{a.description}</p>}
+                                    <div className="flex flex-wrap gap-x-4 gap-y-1 mt-3 text-sm">
+                                        {a.fileUrl && <a href={a.fileUrl} target="_blank" rel="noreferrer" className="text-blue-500 hover:underline"><i className="fas fa-file-download mr-1"></i>ไฟล์จากครู</a>}
+                                        {a.linkUrl && <a href={a.linkUrl} target="_blank" rel="noreferrer" className="text-purple-500 hover:underline"><i className="fas fa-link mr-1"></i>ลิงก์งาน</a>}
+                                    </div>
+
+                                    {redo && (
+                                        <div className="mt-4 p-3 bg-orange-50 border-l-4 border-orange-400 rounded-xl text-sm text-orange-700">
+                                            <div className="font-bold"><i className="fas fa-exclamation-circle mr-1"></i>ครูให้ส่งงานนี้ใหม่</div>
+                                            {s.feedback ? <div className="mt-1">เหตุผล: {s.feedback}</div> : <div className="mt-1 text-orange-500">ไม่ได้ระบุเหตุผล</div>}
+                                        </div>
+                                    )}
+
+                                    {s && (
+                                        <div className="mt-4 p-3 bg-white rounded-xl border border-gray-100 text-sm space-y-1">
+                                            <div>
+                                                <i className="fas fa-paperclip mr-1 text-gray-400"></i>
+                                                {s.fileUrl
+                                                    ? <a href={s.fileUrl} target="_blank" rel="noreferrer" className="text-blue-500 hover:underline">งานที่ส่ง</a>
+                                                    : <span className="text-gray-400">ไม่มีไฟล์/ลิงก์</span>}
+                                                {s.description && <span className="text-gray-400"> · "{s.description}"</span>}
+                                            </div>
+                                            {s.status === 'ตรวจแล้ว' && (
+                                                <div>
+                                                    <span className="font-bold text-green-600">คะแนน: {s.score === '' ? '-' : s.score}</span>
+                                                    {s.feedback && <div className="text-gray-600">ความเห็นครู: {s.feedback}</div>}
+                                                    {s.annotatedUrl && <a href={s.annotatedUrl} target="_blank" rel="noreferrer" className="inline-block mt-1 text-blue-600 underline font-bold"><i className="fas fa-pen-fancy mr-1"></i>ดูงานที่ครูเขียนตรวจให้</a>}
+                                                </div>
+                                            )}
+                                            {s.status === 'รอตรวจ' && <div className="text-xs text-gray-400">หากต้องการส่งใหม่ ให้แจ้งครูกด "ให้ส่งใหม่"</div>}
+                                        </div>
+                                    )}
+
+                                    {canSubmit && openId !== a.assignmentId && (
+                                        <Button color={redo ? "orange" : "purple"} className="mt-4" onClick={() => openForm(a.assignmentId)}><i className="fas fa-paper-plane mr-2"></i>{redo ? 'ส่งงานใหม่' : 'ส่งงาน'}</Button>
+                                    )}
+
+                                    {canSubmit && openId === a.assignmentId && (
+                                        <form onSubmit={e => handleSubmit(e, a)} className="mt-4 space-y-3 bg-white p-4 rounded-2xl border border-purple-100">
+                                            <div>
+                                                <label className="text-xs text-gray-500">แนบไฟล์งาน</label>
+                                                <input type="file" className="w-full p-2 rounded-xl border-2 border-gray-100 bg-white" onChange={e => setFile(e.target.files[0] || null)} />
+                                            </div>
+                                            <div>
+                                                <label className="text-xs text-gray-500">หรือใส่ลิงก์งาน</label>
+                                                <input type="url" className="w-full p-2 rounded-xl border-2 border-gray-100" placeholder="https://..." value={form.linkUrl} onChange={e => setForm({ ...form, linkUrl: e.target.value })} />
+                                            </div>
+                                            <div>
+                                                <label className="text-xs text-gray-500">หมายเหตุถึงครู (ถ้ามี)</label>
+                                                <textarea className="w-full p-2 rounded-xl border-2 border-gray-100" rows="2" value={form.description} onChange={e => setForm({ ...form, description: e.target.value })}></textarea>
+                                            </div>
+                                            <div className="flex flex-wrap gap-2">
+                                                <Button type="submit" color="green">ยืนยันส่งงาน</Button>
+                                                <Button color="gray" onClick={() => setOpenId(null)}>ยกเลิก</Button>
+                                            </div>
+                                        </form>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
+                </div>
+            );
+        };
+
+        // --- ตรวจงานพร้อมเขียนบนงานนักเรียน ---
+        const scriptCache = {};
+        const loadScript = (src) => scriptCache[src] || (scriptCache[src] = new Promise((res, rej) => {
+            const s = document.createElement('script');
+            s.src = src; s.onload = res;
+            s.onerror = () => { delete scriptCache[src]; rej(new Error('โหลดไลบรารีไม่สำเร็จ (ตรวจสอบอินเทอร์เน็ต)')); };
+            document.head.appendChild(s);
+        }));
+        const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+        const loadPdfJs = async () => {
+            await loadScript(PDFJS + 'pdf.min.js');
+            const lib = window.pdfjsLib;
+            if (!lib.__blobWorker) {
+                const code = await (await fetch(PDFJS + 'pdf.worker.min.js')).text();
+                lib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+                lib.__blobWorker = true;
+            }
+            return lib;
+        };
+        const b64ToBytes = (b64) => { const bin = atob(b64); const a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return a; };
+        const extractFileId = (url) => { const m = String(url || '').match(/\/d\/([a-zA-Z0-9_-]+)/) || String(url || '').match(/[?&]id=([a-zA-Z0-9_-]+)/); return m ? m[1] : null; };
+
+        // ขนาดเส้น/ตัวอักษรคิดเป็นสัดส่วนของความกว้างหน้ากระดาษ (อ้างอิง 800px)
+        const drawStroke = (ctx, st, W) => {
+            const k = W / 800;
+            if (st.type === 'text') {
+                ctx.globalCompositeOperation = 'source-over';
+                ctx.fillStyle = st.color; ctx.textBaseline = 'top';
+                ctx.font = `bold ${st.size * 5 * k}px Sarabun, sans-serif`;
+                st.text.split('\n').forEach((l, i) => ctx.fillText(l, st.x, st.y + i * st.size * 6 * k));
+                return;
+            }
+            ctx.globalCompositeOperation = st.erase ? 'destination-out' : 'source-over';
+            ctx.strokeStyle = st.color; ctx.lineWidth = st.size * k; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+            const p = st.pts;
+            ctx.beginPath(); ctx.moveTo(p[0].x, p[0].y);
+            if (p.length === 1) ctx.lineTo(p[0].x + 0.01, p[0].y);
+            for (let i = 1; i < p.length; i++) ctx.lineTo(p[i].x, p[i].y);
+            ctx.stroke();
+            ctx.globalCompositeOperation = 'source-over';
+        };
+
+        const PageCanvas = ({ base, strokes, tool, color, size, ver, onCommit, inkRef }) => {
+            const baseEl = React.useRef(null);
+            const ink = React.useRef(null);
+            const cur = React.useRef(null);
+
+            React.useEffect(() => {
+                const c = baseEl.current; c.width = base.width; c.height = base.height;
+                c.getContext('2d').drawImage(base, 0, 0);
+            }, [base]);
+            React.useEffect(() => {
+                const c = ink.current; c.width = base.width; c.height = base.height;
+                const ctx = c.getContext('2d');
+                strokes.forEach(st => drawStroke(ctx, st, c.width));
+                inkRef(c);
+            }, [ver, base]);
+
+            const pos = (e) => {
+                const c = ink.current, r = c.getBoundingClientRect();
+                return { x: (e.clientX - r.left) * c.width / r.width, y: (e.clientY - r.top) * c.height / r.height };
+            };
+            const down = (e) => {
+                if (tool === 'hand') return;
+                e.preventDefault();
+                const p = pos(e);
+                if (tool === 'text') {
+                    const t = prompt('พิมพ์ข้อความที่ต้องการเขียนบนงาน');
+                    if (t) { strokes.push({ type: 'text', x: p.x, y: p.y, text: t, color, size }); onCommit(); }
+                    return;
+                }
+                ink.current.setPointerCapture(e.pointerId);
+                cur.current = { type: 'path', erase: tool === 'eraser', color, size: tool === 'eraser' ? size * 4 : size, pts: [p] };
+                strokes.push(cur.current);
+                drawStroke(ink.current.getContext('2d'), cur.current, ink.current.width);
+            };
+            const move = (e) => {
+                if (!cur.current) return;
+                const p = pos(e), pts = cur.current.pts, prev = pts[pts.length - 1];
+                pts.push(p);
+                drawStroke(ink.current.getContext('2d'), { ...cur.current, pts: [prev, p] }, ink.current.width);
+            };
+            const up = () => { if (cur.current) { cur.current = null; onCommit(); } };
+
+            return (
+                <div className="relative bg-white shadow-lg">
+                    <canvas ref={baseEl} className="block w-full h-auto" />
+                    <canvas ref={ink} className="absolute inset-0 w-full h-full"
+                        style={{ touchAction: tool === 'hand' ? 'auto' : 'none', pointerEvents: tool === 'hand' ? 'none' : 'auto', cursor: tool === 'text' ? 'text' : 'crosshair' }}
+                        onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} />
+                </div>
+            );
+        };
+
+        const GradingModal = ({ sub, title, onClose, onSaved }) => {
+            const [state, setState] = React.useState('loading'); // loading | ready | unsupported | error
+            const [msg, setMsg] = React.useState('');
+            const [pages, setPages] = React.useState([]);
+            const strokesRef = React.useRef([]);
+            const inkEls = React.useRef([]);
+            const history = React.useRef([]);
+            const [ver, setVer] = React.useState(0);
+            const [tool, setTool] = React.useState('pen');
+            const [color, setColor] = React.useState('#ef4444');
+            const [size, setSize] = React.useState(4);
+            const [zoom, setZoom] = React.useState(100);
+            const [score, setScore] = React.useState(sub.score ?? '');
+            const [feedback, setFeedback] = React.useState(sub.feedback ?? '');
+            const [saving, setSaving] = React.useState(false);
+            const [uploading, setUploading] = React.useState(false);
+            const [progress, setProgress] = React.useState(0);
+            const fileId = extractFileId(sub.fileUrl);
+
+            React.useEffect(() => {
+                (async () => {
+                    if (!sub.fileUrl) { setState('unsupported'); setMsg('นักเรียนไม่ได้แนบไฟล์หรือลิงก์'); return; }
+                    if (!fileId) { setState('unsupported'); setMsg('งานนี้ส่งเป็นลิงก์ภายนอก ไม่สามารถเขียนบนงานได้ (เปิดดูจากลิงก์ด้านบน)'); return; }
+                    const r = await api('getSubmissionFile', { fileId });
+                    if (r.status !== 'success') {
+                        setState('error');
+                        setMsg(String(r.message || '').startsWith('Unknown action') ? 'เซิร์ฟเวอร์ Apps Script ยังเป็นโค้ดเวอร์ชันเก่า หรือ GOOGLE_SCRIPT_URL ชี้ไปที่ deployment เก่า (ดูวิธีตรวจในคำแนะนำ)' : (r.message || 'โหลดไฟล์ไม่สำเร็จ'));
+                        return;
+                    }
+                    const bytes = b64ToBytes(r.base64);
+                    const arr = [];
+                    if (r.mimeType === 'application/pdf') {
+                        const lib = await loadPdfJs();
+                        const pdf = await lib.getDocument({ data: bytes }).promise;
+                        for (let i = 1; i <= Math.min(pdf.numPages, 30); i++) {
+                            const page = await pdf.getPage(i);
+                            const sc = 1200 / page.getViewport({ scale: 1 }).width;
+                            const v = page.getViewport({ scale: sc });
+                            const c = document.createElement('canvas');
+                            c.width = Math.round(v.width); c.height = Math.round(v.height);
+                            await page.render({ canvasContext: c.getContext('2d'), viewport: v }).promise;
+                            arr.push(c);
+                        }
+                    } else if (/^image\/(jpeg|png|webp|gif)$/.test(r.mimeType)) {
+                        const url = URL.createObjectURL(new Blob([bytes], { type: r.mimeType }));
+                        const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('เปิดรูปภาพไม่ได้')); im.src = url; });
+                        const sc = Math.min(1, 2400 / Math.max(img.width, img.height));
+                        const c = document.createElement('canvas');
+                        c.width = Math.round(img.width * sc); c.height = Math.round(img.height * sc);
+                        const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+                        ctx.drawImage(img, 0, 0, c.width, c.height);
+                        arr.push(c);
+                    } else {
+                        setState('unsupported'); setMsg('ไฟล์ชนิดนี้ (' + r.mimeType + ') เขียนบนหน้านี้ไม่ได้ รองรับเฉพาะรูปภาพและ PDF (เปิดดูจากลิงก์ด้านบน)'); return;
+                    }
+                    strokesRef.current = arr.map(() => []);
+                    setPages(arr); setState('ready');
+                })().catch(err => { setState('error'); setMsg(err.message); });
+            }, []);
+
+            const commit = (i) => { history.current.push(i); setVer(v => v + 1); };
+            const undo = () => {
+                const i = history.current.pop();
+                if (i === undefined) return;
+                strokesRef.current[i].pop(); setVer(v => v + 1);
+            };
+            const clearAll = () => {
+                if (!confirm('ล้างสิ่งที่เขียนทั้งหมด?')) return;
+                strokesRef.current = strokesRef.current.map(() => []); history.current = []; setVer(v => v + 1);
+            };
+            const hasInk = () => strokesRef.current.some(a => a.length > 0);
+
+            const toBlob = (c, type, q) => new Promise(res => c.toBlob(res, type, q));
+            const buildFile = async () => {
+                const comps = pages.map((base, i) => {
+                    const c = document.createElement('canvas'); c.width = base.width; c.height = base.height;
+                    const ctx = c.getContext('2d'); ctx.drawImage(base, 0, 0);
+                    if (inkEls.current[i]) ctx.drawImage(inkEls.current[i], 0, 0);
+                    return c;
+                });
+                const baseName = 'ตรวจแล้ว_' + sub.studentName;
+                if (comps.length === 1) {
+                    return new File([await toBlob(comps[0], 'image/jpeg', 0.88)], baseName + '.jpg', { type: 'image/jpeg' });
+                }
+                await loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js');
+                const { jsPDF } = window.jspdf;
+                let doc;
+                comps.forEach((c, i) => {
+                    const o = c.width > c.height ? 'l' : 'p';
+                    if (i === 0) doc = new jsPDF({ orientation: o, unit: 'px', format: [c.width, c.height], hotfixes: ['px_scaling'] });
+                    else doc.addPage([c.width, c.height], o);
+                    doc.addImage(c.toDataURL('image/jpeg', 0.85), 'JPEG', 0, 0, c.width, c.height);
+                });
+                return new File([doc.output('blob')], baseName + '.pdf', { type: 'application/pdf' });
+            };
+
+            const save = async () => {
+                setSaving(true);
+                try {
+                    let annotatedUrl = '';
+                    if (hasInk()) {
+                        const file = await buildFile();
+                        setUploading(true);
+                        annotatedUrl = await uploadFileInChunks(file, setProgress);
+                        setUploading(false);
+                    }
+                    const res = await api('gradeSubmission', { rowIndex: sub.rowIndex, score, feedback, annotatedUrl });
+                    if (res.status !== 'success') throw new Error(res.message || 'บันทึกไม่สำเร็จ');
+                    onSaved();
+                } catch (err) {
+                    alert('บันทึกไม่สำเร็จ: ' + err.message);
+                } finally {
+                    setSaving(false); setUploading(false); setProgress(0);
+                }
+            };
+
+            const Tb = ({ active, onClick, icon, label }) => (
+                <button type="button" onClick={onClick} title={label}
+                    className={`h-10 min-w-[40px] px-2 rounded-xl text-sm font-bold ${active ? 'bg-purple-500 text-white' : 'bg-white text-gray-600 border border-gray-200'}`}>
+                    <i className={`fas ${icon}`}></i>
+                </button>
+            );
+
+            return (
+                <div className="fixed inset-0 z-50 bg-gray-100 flex flex-col" style={{ height: '100dvh' }}>
+                    {uploading && <UploadProgress percent={progress} />}
+
+                    <div className="bg-white shadow px-3 py-2 flex flex-wrap items-center gap-2 shrink-0" style={{ paddingTop: 'max(0.5rem, env(safe-area-inset-top))' }}>
+                        <div className="mr-auto min-w-0">
+                            <div className="font-bold text-gray-800 truncate">{title}</div>
+                            <div className="text-xs text-gray-500 truncate"><i className="fas fa-user-circle"></i> {sub.studentName}
+                                {sub.fileUrl && <a href={sub.fileUrl} target="_blank" rel="noreferrer" className="ml-3 text-blue-500 underline">เปิดงานต้นฉบับ</a>}
+                            </div>
+                        </div>
+                        {state === 'ready' && (
+                            <div className="flex flex-wrap items-center gap-1">
+                                <Tb active={tool === 'hand'} onClick={() => setTool('hand')} icon="fa-hand" label="เลื่อนดู" />
+                                <Tb active={tool === 'pen'} onClick={() => setTool('pen')} icon="fa-pen" label="ปากกา" />
+                                <Tb active={tool === 'text'} onClick={() => setTool('text')} icon="fa-font" label="พิมพ์ข้อความ" />
+                                <Tb active={tool === 'eraser'} onClick={() => setTool('eraser')} icon="fa-eraser" label="ยางลบ" />
+                                <span className="w-px h-6 bg-gray-200 mx-1"></span>
+                                {['#ef4444', '#2563eb', '#16a34a', '#111827'].map(c => (
+                                    <button key={c} onClick={() => setColor(c)} className={`w-8 h-8 rounded-full border-2 ${color === c ? 'border-purple-500 scale-110' : 'border-white shadow'}`} style={{ background: c }} aria-label={c}></button>
+                                ))}
+                                <span className="w-px h-6 bg-gray-200 mx-1"></span>
+                                {[[2, 'S'], [4, 'M'], [8, 'L']].map(([v, l]) => (
+                                    <button key={v} onClick={() => setSize(v)} className={`w-8 h-10 rounded-lg text-xs font-bold ${size === v ? 'bg-purple-100 text-purple-700' : 'text-gray-500'}`}>{l}</button>
+                                ))}
+                                <span className="w-px h-6 bg-gray-200 mx-1"></span>
+                                <Tb onClick={undo} icon="fa-rotate-left" label="ย้อนกลับ" />
+                                <Tb onClick={clearAll} icon="fa-trash" label="ล้างทั้งหมด" />
+                                <Tb onClick={() => setZoom(z => Math.max(50, z - 25))} icon="fa-magnifying-glass-minus" label="ย่อ" />
+                                <Tb onClick={() => setZoom(z => Math.min(300, z + 25))} icon="fa-magnifying-glass-plus" label="ขยาย" />
+                            </div>
+                        )}
+                    </div>
+
+                    <div className="flex-1 min-h-0 flex flex-col md:flex-row">
+                        <div className="flex-1 min-h-0 overflow-auto p-3">
+                            {state === 'loading' && <div className="text-center text-purple-600 font-bold mt-20 animate-pulse"><i className="fas fa-spinner fa-spin mr-2"></i>กำลังโหลดงานนักเรียน...</div>}
+                            {(state === 'error' || state === 'unsupported') && (
+                                <div className={`max-w-lg mx-auto mt-10 p-5 rounded-2xl text-center ${state === 'error' ? 'bg-red-50 text-red-600' : 'bg-yellow-50 text-yellow-700'}`}>
+                                    <i className="fas fa-info-circle text-2xl mb-2"></i>
+                                    <div>{msg}</div>
+                                    {sub.fileUrl && <a href={sub.fileUrl} target="_blank" rel="noreferrer" className="inline-block mt-3 text-blue-600 underline font-bold">เปิดงานนักเรียน</a>}
+                                    <div className="text-xs mt-3 opacity-75">ยังให้คะแนนและความเห็นได้ที่แผงด้านข้าง/ด้านล่าง</div>
+                                </div>
+                            )}
+                            {state === 'ready' && (
+                                <div className="mx-auto space-y-4" style={{ width: zoom + '%' }}>
+                                    {pages.map((base, i) => (
+                                        <PageCanvas key={i} base={base} strokes={strokesRef.current[i]} tool={tool} color={color} size={size}
+                                            ver={ver} onCommit={() => commit(i)} inkRef={el => { inkEls.current[i] = el; }} />
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+
+                        <div className="md:w-72 shrink-0 bg-white border-t md:border-t-0 md:border-l p-3 space-y-3 overflow-y-auto max-h-[42vh] md:max-h-none" style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}>
+                            {sub.description && <div className="text-xs text-gray-500 bg-gray-50 p-2 rounded-lg">หมายเหตุจากนักเรียน: "{sub.description}"</div>}
+                            <div>
+                                <label className="text-xs font-bold text-gray-500">คะแนน</label>
+                                <input type="text" className="w-full p-2 border rounded-lg bg-gray-50 text-center font-bold text-green-600" value={score} onChange={e => setScore(e.target.value)} />
+                            </div>
+                            <div>
+                                <label className="text-xs font-bold text-gray-500">Feedback</label>
+                                <textarea className="w-full p-2 border rounded-lg bg-gray-50" rows="3" value={feedback} onChange={e => setFeedback(e.target.value)}></textarea>
+                            </div>
+                            {sub.annotatedUrl && <a href={sub.annotatedUrl} target="_blank" rel="noreferrer" className="block text-xs text-blue-500 underline">ดูไฟล์ที่เคยเขียนส่งกลับไปแล้ว</a>}
+                            <div className="text-xs text-gray-400">หากมีการเขียนบนงาน ระบบจะบันทึกเป็นไฟล์ใหม่และส่งกลับให้นักเรียนอัตโนมัติ</div>
+                            <div className="flex gap-2">
+                                <Button color="green" className="flex-1" onClick={save} disabled={saving}>{saving ? 'กำลังบันทึก...' : 'บันทึกและส่งกลับ'}</Button>
+                                <Button color="gray" onClick={onClose} disabled={saving}>ปิด</Button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        // 3. Teacher Dashboard
+        const TeacherDashboard = ({ user, onLogout }) => {
+            const [activeTab, setActiveTab] = React.useState('students');
+            const [loading, setLoading] = React.useState(false);
+            const [menuOpen, setMenuOpen] = React.useState(false);
+            const [gradingSub, setGradingSub] = React.useState(null);
+            const [uploadProgress, setUploadProgress] = React.useState(0);
+            const [isUploading, setIsUploading] = React.useState(false);
+
+            const [students, setStudents] = React.useState([]);
+            const [subjects, setSubjects] = React.useState([]);
+            const [assignments, setAssignments] = React.useState([]);
+            const [submissions, setSubmissions] = React.useState([]);
+
+            const [editingStudent, setEditingStudent] = React.useState(null);
+            const [editingSubject, setEditingSubject] = React.useState(null);
+            const [editingAssignment, setEditingAssignment] = React.useState(null);
+
+            const emptyAssignment = { subject: '', rooms: [], title: '', description: '', linkUrl: '' };
+            const [studentForm, setStudentForm] = React.useState({ room: '', studentId: '', number: '', name: '' });
+            const [subjectForm, setSubjectForm] = React.useState('');
+            const [assignmentForm, setAssignmentForm] = React.useState(emptyAssignment);
+            const [assignmentFile, setAssignmentFile] = React.useState(null);
+
+            const [gradingData, setGradingData] = React.useState({ rowIndex: null, score: '', feedback: '' });
+
+            const [filterRoom, setFilterRoom] = React.useState('');
+            const [gradingFilterRoom, setGradingFilterRoom] = React.useState('');
+            const [gradingFilterAssignment, setGradingFilterAssignment] = React.useState('');
+            const [gradingFilterStatus, setGradingFilterStatus] = React.useState('');
+            const [downloadRoom, setDownloadRoom] = React.useState('');
+
+            const fileInputRef = React.useRef(null);
+
+            React.useEffect(() => { fetchInitialData(); }, []);
+
+            const fetchInitialData = async () => {
+                setLoading(true);
+                try {
+                    const [studs, subs, assigns, subms] = await Promise.all([
+                        api('getStudents'), api('getSubjects'), api('getAssignments'), api('getSubmissions')
+                    ]);
+                    if (Array.isArray(studs)) setStudents(studs);
+                    if (Array.isArray(subs)) setSubjects(subs);
+                    if (Array.isArray(assigns)) setAssignments(assigns);
+                    if (Array.isArray(subms)) setSubmissions(subms);
+                } catch (err) { console.error(err); }
+                setLoading(false);
+            };
+
+            const getAssignmentTitle = (id) => {
+                const found = assignments.find(a => a.assignmentId === id);
+                return found ? found.title : '(งานอาจถูกลบ)';
+            };
+            const getStudentRoom = (id) => {
+                const found = students.find(s => String(s.studentId) === String(id));
+                return found ? found.room : '-';
+            };
+            const showError = (res) => { if (res && res.status === 'error') alert(res.message); };
+
+            // --- Students ---
+            const handleStudentSubmit = async (e) => {
+                e.preventDefault();
+                setLoading(true);
+                let res;
+                if (editingStudent) {
+                    res = await api('editStudent', { ...studentForm, rowIndex: editingStudent.rowIndex });
+                    setEditingStudent(null);
+                } else {
+                    res = await api('addStudent', studentForm);
+                }
+                showError(res);
+                setStudentForm({ room: '', studentId: '', number: '', name: '' });
+                const updated = await api('getStudents');
+                setStudents(Array.isArray(updated) ? updated : []);
+                setLoading(false);
+            };
+            const startEditStudent = (s) => {
+                setEditingStudent(s);
+                setStudentForm({ room: s.room, studentId: s.studentId, number: s.number, name: s.name });
+            };
+            const cancelEditStudent = () => {
+                setEditingStudent(null);
+                setStudentForm({ room: '', studentId: '', number: '', name: '' });
+            };
+
+            const handleExcelImport = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = async (evt) => {
+                    try {
+                        const data = new Uint8Array(evt.target.result);
+                        const wb = XLSX.read(data, { type: 'array' });
+                        const jsonData = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1 });
+                        const imported = [];
+                        for (let i = 1; i < jsonData.length; i++) {
+                            const row = jsonData[i];
+                            if (row && row[1] && row[3]) {
+                                imported.push({ room: String(row[0] || ''), studentId: String(row[1]), number: String(row[2] || ''), name: String(row[3]) });
+                            }
+                        }
+                        if (imported.length > 0 && confirm(`ยืนยันนำเข้า ${imported.length} รายการ?`)) {
+                            setLoading(true);
+                            showError(await api('importStudents', { students: imported }));
+                            const updated = await api('getStudents');
+                            setStudents(Array.isArray(updated) ? updated : []);
+                            setLoading(false);
+                        }
+                    } catch (err) { alert('Excel Error: ' + err.message); setLoading(false); }
+                };
+                reader.readAsArrayBuffer(file);
+                e.target.value = null;
+            };
+
+            // --- Subjects ---
+            const handleSubjectSubmit = async (e) => {
+                e.preventDefault();
+                setLoading(true);
+                if (editingSubject) {
+                    showError(await api('editSubject', { subjectName: subjectForm, rowIndex: editingSubject.rowIndex }));
+                    setEditingSubject(null);
+                } else {
+                    showError(await api('addSubject', { subjectName: subjectForm }));
+                }
+                setSubjectForm('');
+                const updated = await api('getSubjects');
+                setSubjects(Array.isArray(updated) ? updated : []);
+                setLoading(false);
+            };
+
+            // --- Assignments ---
+            const handleAssignmentSubmit = async (e) => {
+                e.preventDefault();
+                if (!assignmentForm.subject) return alert("เลือกวิชา");
+                if (assignmentForm.rooms.length === 0) return alert("เลือกห้อง");
+
+                let fileUrl = '';
+                if (assignmentFile) {
+                    try {
+                        setIsUploading(true);
+                        fileUrl = await uploadFileInChunks(assignmentFile, setUploadProgress);
+                    } catch (err) {
+                        return alert("Upload Failed: " + err.message);
+                    } finally {
+                        setIsUploading(false);
+                        setUploadProgress(0);
+                    }
+                }
+
+                setLoading(true);
+                const payload = { ...assignmentForm, fileUrl };
+                let res;
+                if (editingAssignment) {
+                    res = await api('editAssignment', { ...payload, rowIndex: editingAssignment.rowIndex });
+                } else {
+                    res = await api('createAssignment', payload);
+                }
+                showError(res);
+                setEditingAssignment(null);
+                setAssignmentForm(emptyAssignment);
+                setAssignmentFile(null);
+                const updated = await api('getAssignments');
+                setAssignments(Array.isArray(updated) ? updated : []);
+                setLoading(false);
+            };
+
+            const startEditAssignment = (a) => {
+                setEditingAssignment(a);
+                setAssignmentFile(null);
+                setAssignmentForm({ subject: a.subject, rooms: a.rooms, title: a.title, description: a.description || '', linkUrl: a.linkUrl || '' });
+            };
+
+            // --- Common ---
+            const handleDelete = async (sheetName, rowIndex) => {
+                if (!confirm("ยืนยันการลบข้อมูลนี้?")) return;
+                setLoading(true);
+                showError(await api('deleteRow', { sheetName, rowIndex }));
+                await fetchInitialData();
+            };
+
+            const handleRejectSubmission = async (sub) => {
+                const reason = prompt("สั่งให้ " + sub.studentName + " ส่งงานใหม่\nระบุเหตุผล/สิ่งที่ต้องแก้ไข (ไม่บังคับ)", "");
+                if (reason === null) return;
+                setLoading(true);
+                showError(await api('rejectSubmission', { rowIndex: sub.rowIndex, reason }));
+                const updated = await api('getSubmissions');
+                setSubmissions(Array.isArray(updated) ? updated : []);
+                setLoading(false);
+            };
+
+            const handleGrade = async () => {
+                setLoading(true);
+                showError(await api('gradeSubmission', gradingData));
+                setGradingData({ rowIndex: null, score: '', feedback: '' });
+                const updated = await api('getSubmissions');
+                setSubmissions(Array.isArray(updated) ? updated : []);
+                setLoading(false);
+            };
+
+            // --- Excel Download ---
+            const handleDownloadScore = () => {
+                if (!downloadRoom) return alert("กรุณาเลือกห้องเรียนที่ต้องการดาวน์โหลด");
+                setLoading(true);
+                try {
+                    const targetStudents = students
+                        .filter(s => s.room === downloadRoom)
+                        .sort((a, b) => (parseInt(a.number) || 0) - (parseInt(b.number) || 0));
+                    const targetAssignments = assignments.filter(a => a.rooms.map(String).includes(String(downloadRoom)));
+                    if (targetStudents.length === 0) throw new Error("ไม่พบข้อมูลนักเรียนในห้องนี้");
+
+                    // ทำชื่อคอลัมน์ไม่ให้ซ้ำ (ถ้างานชื่อซ้ำกันข้อมูลจะไม่ทับกัน)
+                    const used = {};
+                    const colNames = targetAssignments.map(a => {
+                        let name = a.title;
+                        used[name] = (used[name] || 0) + 1;
+                        if (used[name] > 1) name = `${a.title} (${used[a.title]})`;
+                        return name;
+                    });
+
+                    const exportData = targetStudents.map(std => {
+                        const row = { 'ห้อง': std.room, 'รหัสประจำตัว': std.studentId, 'เลขที่': std.number, 'ชื่อ-สกุล': std.name };
+                        targetAssignments.forEach((ass, i) => {
+                            const sub = submissions.find(s => String(s.studentId) === String(std.studentId) && s.assignmentId === ass.assignmentId);
+                            let cellValue = 'ไม่ส่ง';
+                            if (sub) {
+                                if (sub.status === 'ตรวจแล้ว') {
+                                    const n = parseFloat(sub.score);
+                                    cellValue = isNaN(n) ? (sub.score === '' ? 0 : sub.score) : n;
+                                } else if (sub.status === 'ให้ส่งใหม่') {
+                                    cellValue = 'ให้ส่งใหม่';
+                                } else {
+                                    cellValue = 'รอตรวจ';
+                                }
+                            }
+                            row[colNames[i]] = cellValue;
+                        });
+                        return row;
+                    });
+
+                    const ws = XLSX.utils.json_to_sheet(exportData);
+                    const range = XLSX.utils.decode_range(ws['!ref']);
+                    for (let R = range.s.r; R <= range.e.r; ++R) {
+                        for (let C = range.s.c; C <= range.e.c; ++C) {
+                            const cell = ws[XLSX.utils.encode_cell({ r: R, c: C })];
+                            if (!cell || cell.v === undefined || cell.v === null) continue; // เดิมใช้ cell.v ตรง ๆ ทำให้คะแนน 0 ไม่ถูกจัดสไตล์
+                            cell.s = cell.s || {};
+                            cell.s.alignment = { horizontal: "center", vertical: "center" };
+
+                            if (R === 0) {
+                                cell.s.font = { bold: true, color: { rgb: "000000" } };
+                                cell.s.fill = { fgColor: { rgb: "E0E0E0" } };
+                            } else if (cell.v === 'รอตรวจ') {
+                                cell.s.font = { color: { rgb: "B8860B" }, bold: true };
+                            } else if (cell.v === 'ให้ส่งใหม่') {
+                                cell.s.font = { color: { rgb: "C55A11" }, bold: true };
+                            } else if (cell.v === 'ไม่ส่ง') {
+                                cell.s.font = { color: { rgb: "FF0000" }, bold: true };
+                            } else if (C > 3 && (typeof cell.v === 'number' || !isNaN(parseFloat(cell.v)))) {
+                                cell.s.font = { color: { rgb: "0000FF" }, bold: true };
+                            }
+                        }
+                    }
+                    ws['!cols'] = [{ wch: 10 }, { wch: 15 }, { wch: 8 }, { wch: 25 }, ...targetAssignments.map(() => ({ wch: 15 }))];
+
+                    const wb = XLSX.utils.book_new();
+                    XLSX.utils.book_append_sheet(wb, ws, "คะแนนรวม");
+                    // ห้อง "1/1" มีเครื่องหมาย / ซึ่งใช้ในชื่อไฟล์ไม่ได้
+                    XLSX.writeFile(wb, `คะแนนรวม_ห้อง${String(downloadRoom).replace(/[\\/:*?"<>|]/g, '-')}.xlsx`);
+                } catch (err) {
+                    alert(err.message);
+                } finally {
+                    setLoading(false);
+                }
+            };
+
+            const safeStudents = Array.isArray(students) ? students : [];
+            const uniqueRooms = [...new Set(safeStudents.map(s => s.room))].sort();
+
+            const SidebarItem = ({ id, icon, label }) => (
+                <button onClick={() => { setActiveTab(id); setMenuOpen(false); }}
+                    className={`w-full text-left p-3 rounded-xl flex items-center gap-3 transition-all mb-2 ${activeTab === id ? 'bg-white text-purple-600 shadow-md font-bold' : 'text-gray-600 hover:bg-white/50'}`}>
+                    <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${activeTab === id ? 'bg-purple-100' : 'bg-gray-200'}`}>
+                        <i className={`fas ${icon}`}></i>
+                    </div>
+                    {label}
+                </button>
+            );
+
+            const countStatus = (st) => submissions.filter(s => s.status === st).length;
+            const filteredSubmissions = submissions.filter(sub => {
+                const matchAssignment = gradingFilterAssignment ? sub.assignmentId === gradingFilterAssignment : true;
+                const matchRoom = gradingFilterRoom ? getStudentRoom(sub.studentId) === gradingFilterRoom : true;
+                const matchStatus = gradingFilterStatus ? sub.status === gradingFilterStatus : true;
+                return matchAssignment && matchRoom && matchStatus;
+            });
+
+            const inputCls = "w-full p-2 rounded-xl border-2 border-gray-100 focus:border-purple-300 outline-none";
+
+            return (
+                <div className="flex flex-col md:flex-row overflow-hidden" style={{ height: '100dvh' }}>
+                    {loading && <Loading />}
+                    {isUploading && <UploadProgress percent={uploadProgress} />}
+                    {gradingSub && (
+                        <GradingModal sub={gradingSub} title={getAssignmentTitle(gradingSub.assignmentId)}
+                            onClose={() => setGradingSub(null)}
+                            onSaved={async () => {
+                                setGradingSub(null);
+                                const updated = await api('getSubmissions');
+                                setSubmissions(Array.isArray(updated) ? updated : []);
+                            }} />
+                    )}
+
+                    {/* Mobile top bar */}
+                    <div className="md:hidden flex items-center justify-between bg-white/90 backdrop-blur-md shadow px-4 py-3 shrink-0" style={{ paddingTop: 'max(0.75rem, env(safe-area-inset-top))' }}>
+                        <button onClick={() => setMenuOpen(true)} className="w-10 h-10 rounded-xl bg-purple-100 text-purple-600" aria-label="เมนู"><i className="fas fa-bars"></i></button>
+                        <div className="font-bold text-purple-700"><i className="fas fa-graduation-cap mr-2"></i>Teacher</div>
+                        <button onClick={onLogout} className="w-10 h-10 rounded-xl bg-red-50 text-red-500" aria-label="ออกจากระบบ"><i className="fas fa-sign-out-alt"></i></button>
+                    </div>
+                    {menuOpen && <div className="md:hidden fixed inset-0 bg-black/40 z-30" onClick={() => setMenuOpen(false)}></div>}
+
+                    {/* Sidebar (มือถือ = ลิ้นชักเลื่อนออกมา, เดสก์ท็อป = ติดข้าง) */}
+                    <div className={`fixed md:static inset-y-0 left-0 z-40 w-64 shrink-0 bg-white/95 md:bg-white/80 backdrop-blur-md shadow-xl flex flex-col p-4 border-r border-white overflow-y-auto transition-transform duration-200 ${menuOpen ? 'translate-x-0' : '-translate-x-full'} md:translate-x-0`}>
+                        <div className="p-4 mb-6 bg-gradient-to-r from-purple-500 to-pink-500 rounded-2xl text-white shadow-lg shadow-purple-200">
+                            <h2 className="text-xl font-bold"><i className="fas fa-graduation-cap"></i> Teacher</h2>
+                            <p className="text-sm opacity-90 mt-1">ยินดีต้อนรับ: {user.name}</p>
+                        </div>
+                        <nav className="flex-1">
+                            <SidebarItem id="students" icon="fa-user-graduate" label="จัดการนักเรียน" />
+                            <SidebarItem id="subjects" icon="fa-book-open" label="จัดการวิชา" />
+                            <SidebarItem id="assignments" icon="fa-clipboard-list" label="สั่งการบ้าน" />
+                            <SidebarItem id="grading" icon="fa-check-circle" label="ตรวจงาน" />
+                            <SidebarItem id="downloads" icon="fa-file-export" label="ดาวน์โหลดคะแนน" />
+                        </nav>
+                        <button onClick={onLogout} className="mt-4 p-2 text-red-500 hover:bg-red-50 rounded-xl transition text-center font-bold">
+                            <i className="fas fa-sign-out-alt mr-2"></i> ออกจากระบบ
+                        </button>
+                    </div>
+
+                    {/* Content */}
+                    <div className="flex-1 min-w-0 p-3 sm:p-5 md:p-8 overflow-y-auto">
+
+                        {/* --- Students --- */}
+                        {activeTab === 'students' && (
+                            <div className="max-w-6xl mx-auto space-y-6">
+                                <h2 className="text-2xl md:text-3xl font-bold text-gray-800 drop-shadow-sm">จัดการนักเรียน</h2>
+
+                                <div className="card-pastel p-4 md:p-6 rounded-3xl shadow-lg">
+                                    <div className="flex justify-between items-center mb-4">
+                                        <h3 className="font-bold text-xl text-purple-700">{editingStudent ? '✏️ แก้ไขข้อมูลนักเรียน' : '➕ เพิ่มนักเรียนใหม่'}</h3>
+                                        {editingStudent && <button onClick={cancelEditStudent} className="text-red-500 hover:underline">ยกเลิกแก้ไข</button>}
+                                    </div>
+                                    <form onSubmit={handleStudentSubmit} className="grid grid-cols-1 md:grid-cols-6 gap-4 items-end mb-4">
+                                        <div><label className="text-xs ml-1 text-gray-500">ห้อง</label><input className={inputCls} value={studentForm.room} onChange={e => setStudentForm({ ...studentForm, room: e.target.value })} placeholder="1/1" required /></div>
+                                        <div><label className="text-xs ml-1 text-gray-500">รหัส</label><input className={inputCls} value={studentForm.studentId} onChange={e => setStudentForm({ ...studentForm, studentId: e.target.value })} placeholder="1234" required /></div>
+                                        <div><label className="text-xs ml-1 text-gray-500">เลขที่</label><input className={inputCls} value={studentForm.number} onChange={e => setStudentForm({ ...studentForm, number: e.target.value })} placeholder="10" required /></div>
+                                        <div className="md:col-span-2"><label className="text-xs ml-1 text-gray-500">ชื่อ-สกุล</label><input className={inputCls} value={studentForm.name} onChange={e => setStudentForm({ ...studentForm, name: e.target.value })} placeholder="ชื่อ-สกุล" required /></div>
+                                        <Button type="submit" color={editingStudent ? "yellow" : "green"} className="h-[42px]">{editingStudent ? 'บันทึกแก้ไข' : 'เพิ่ม'}</Button>
+                                    </form>
+
+                                    {!editingStudent && (
+                                        <div className="flex justify-end items-center border-t pt-4">
+                                            <input type="file" accept=".xlsx, .xls" onChange={handleExcelImport} ref={fileInputRef} className="hidden" />
+                                            <Button color="blue" onClick={() => fileInputRef.current.click()}><i className="fas fa-file-excel mr-2"></i> Import Excel</Button>
+                                        </div>
+                                    )}
+                                </div>
+
+                                <div className="card-pastel p-4 md:p-6 rounded-3xl shadow-lg">
+                                    <div className="flex flex-wrap gap-2 justify-between mb-4">
+                                        <h3 className="font-bold text-gray-700">รายชื่อนักเรียน ({safeStudents.length})</h3>
+                                        <select className="border p-1 rounded-lg bg-white" value={filterRoom} onChange={e => setFilterRoom(e.target.value)}>
+                                            <option value="">ทุกห้องเรียน</option>
+                                            {uniqueRooms.map(r => <option key={r} value={r}>{r}</option>)}
+                                        </select>
+                                    </div>
+                                    <div className="overflow-x-auto rounded-xl">
+                                        <table className="w-full min-w-[640px] text-left bg-white/50">
+                                            <thead className="bg-purple-100 text-purple-800">
+                                                <tr><th className="p-4 rounded-tl-xl">ห้อง</th><th>รหัส</th><th>เลขที่</th><th>ชื่อ-สกุล</th><th className="rounded-tr-xl">จัดการ</th></tr>
+                                            </thead>
+                                            <tbody>
+                                                {safeStudents.filter(s => !filterRoom || s.room === filterRoom).map(s => (
+                                                    <tr key={s.rowIndex} className="border-b border-gray-100 hover:bg-purple-50 transition">
+                                                        <td className="p-3 font-bold text-purple-600">{s.room}</td>
+                                                        <td className="p-3">{s.studentId}</td>
+                                                        <td className="p-3">{s.number}</td>
+                                                        <td className="p-3">{s.name}</td>
+                                                        <td className="p-3 flex gap-2">
+                                                            <button onClick={() => startEditStudent(s)} className="text-yellow-500 hover:text-yellow-600 bg-yellow-100 p-2 rounded-lg"><i className="fas fa-edit"></i></button>
+                                                            <button onClick={() => handleDelete('นักเรียน', s.rowIndex)} className="text-red-500 hover:text-red-600 bg-red-100 p-2 rounded-lg"><i className="fas fa-trash"></i></button>
+                                                        </td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* --- Subjects --- */}
+                        {activeTab === 'subjects' && (
+                            <div className="max-w-4xl mx-auto space-y-6">
+                                <h2 className="text-2xl md:text-3xl font-bold text-gray-800">จัดการวิชาเรียน</h2>
+                                <div className="card-pastel p-4 md:p-6 rounded-3xl shadow-lg">
+                                    <form onSubmit={handleSubjectSubmit} className="flex flex-wrap gap-3">
+                                        <input type="text" placeholder="ชื่อวิชา (เช่น คณิตศาสตร์ 1)" className="flex-1 min-w-[200px] p-3 rounded-xl border-2 border-gray-100 focus:border-purple-300 outline-none" value={subjectForm} onChange={e => setSubjectForm(e.target.value)} required />
+                                        <Button type="submit" color={editingSubject ? "yellow" : "green"}>{editingSubject ? 'บันทึกแก้ไข' : 'เพิ่มวิชา'}</Button>
+                                        {editingSubject && <Button color="gray" onClick={() => { setEditingSubject(null); setSubjectForm(''); }}>ยกเลิก</Button>}
+                                    </form>
+                                </div>
+                                <div className="card-pastel p-4 md:p-6 rounded-3xl shadow-lg overflow-x-auto">
+                                    <table className="w-full min-w-[320px] bg-white/50 rounded-xl overflow-hidden">
+                                        <thead className="bg-blue-100 text-blue-800"><tr><th className="p-4 text-left">ชื่อวิชา</th><th className="p-4 w-32">จัดการ</th></tr></thead>
+                                        <tbody>
+                                            {subjects.map(s => (
+                                                <tr key={s.rowIndex} className="border-b border-gray-100 hover:bg-blue-50">
+                                                    <td className="p-4 font-medium">{s.name}</td>
+                                                    <td className="p-4 flex gap-2">
+                                                        <button onClick={() => { setEditingSubject(s); setSubjectForm(s.name); }} className="text-yellow-500 bg-yellow-100 p-2 rounded-lg"><i className="fas fa-edit"></i></button>
+                                                        <button onClick={() => handleDelete('วิชา', s.rowIndex)} className="text-red-500 bg-red-100 p-2 rounded-lg"><i className="fas fa-trash"></i></button>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* --- Assignments --- */}
+                        {activeTab === 'assignments' && (
+                            <div className="max-w-6xl mx-auto space-y-6">
+                                <h2 className="text-2xl md:text-3xl font-bold text-gray-800">สร้างงาน / สั่งการบ้าน</h2>
+                                <div className="card-pastel p-4 md:p-6 rounded-3xl shadow-lg">
+                                    <div className="flex justify-between items-center mb-4">
+                                        <h3 className="font-bold text-purple-700">{editingAssignment ? '✏️ แก้ไขงาน' : '📝 สร้างงานใหม่'}</h3>
+                                        {editingAssignment && <button onClick={() => { setEditingAssignment(null); setAssignmentForm(emptyAssignment); setAssignmentFile(null); }} className="text-red-500">ยกเลิก</button>}
+                                    </div>
+                                    <form onSubmit={handleAssignmentSubmit} className="space-y-4">
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                            <div>
+                                                <label className="text-xs ml-1 text-gray-500">วิชา</label>
+                                                <select className="w-full p-2 rounded-xl border-2 border-gray-100 bg-white" value={assignmentForm.subject} onChange={e => setAssignmentForm({ ...assignmentForm, subject: e.target.value })} required>
+                                                    <option value="">-- เลือกวิชา --</option>
+                                                    {subjects.map(s => <option key={s.rowIndex} value={s.name}>{s.name}</option>)}
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label className="text-xs ml-1 text-gray-500">ชื่องาน</label>
+                                                <input type="text" className="w-full p-2 rounded-xl border-2 border-gray-100" value={assignmentForm.title} onChange={e => setAssignmentForm({ ...assignmentForm, title: e.target.value })} required />
+                                            </div>
+                                        </div>
+                                        <div>
+                                            <label className="text-xs ml-1 text-gray-500">เลือกห้องเรียน</label>
+                                            <div className="flex flex-wrap gap-2 p-3 border-2 border-gray-100 rounded-xl bg-white">
+                                                {uniqueRooms.map(room => (
+                                                    <label key={room} className={`cursor-pointer px-3 py-1 rounded-full text-sm transition select-none ${assignmentForm.rooms.includes(room) ? 'bg-purple-500 text-white shadow-md' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>
+                                                        <input type="checkbox" className="hidden" checked={assignmentForm.rooms.includes(room)}
+                                                            onChange={e => {
+                                                                const rooms = e.target.checked ? [...assignmentForm.rooms, room] : assignmentForm.rooms.filter(r => r !== room);
+                                                                setAssignmentForm({ ...assignmentForm, rooms });
+                                                            }} />
+                                                        {room}
+                                                    </label>
+                                                ))}
+                                                {uniqueRooms.length === 0 && <span className="text-gray-400">ยังไม่มีห้องเรียน</span>}
+                                            </div>
+                                        </div>
+                                        <div>
+                                            <label className="text-xs ml-1 text-gray-500">รายละเอียดงาน</label>
+                                            <textarea className="w-full p-2 rounded-xl border-2 border-gray-100" rows="3" value={assignmentForm.description} onChange={e => setAssignmentForm({ ...assignmentForm, description: e.target.value })}></textarea>
+                                        </div>
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                            <div>
+                                                <label className="text-xs ml-1 text-gray-500">{editingAssignment ? 'เปลี่ยนไฟล์แนบ (เว้นว่าง = ใช้ไฟล์เดิม)' : 'แนบไฟล์ (ถ้ามี)'}</label>
+                                                <input type="file" key={editingAssignment ? 'e' + editingAssignment.rowIndex : 'new'} className="w-full p-2 bg-white rounded-xl border-2 border-gray-100" onChange={e => setAssignmentFile(e.target.files[0] || null)} />
+                                            </div>
+                                            <div>
+                                                <label className="text-xs ml-1 text-gray-500">ลิ้งค์งาน</label>
+                                                <input type="url" className="w-full p-2 rounded-xl border-2 border-gray-100" placeholder="https://..." value={assignmentForm.linkUrl} onChange={e => setAssignmentForm({ ...assignmentForm, linkUrl: e.target.value })} />
+                                            </div>
+                                        </div>
+                                        <Button type="submit" color={editingAssignment ? "yellow" : "purple"} className="w-full">{editingAssignment ? 'บันทึกการแก้ไข' : 'สร้างงาน'}</Button>
+                                    </form>
+                                </div>
+                                <div className="card-pastel p-4 md:p-6 rounded-3xl shadow-lg overflow-x-auto">
+                                    <table className="w-full min-w-[720px] bg-white/50 rounded-xl text-sm">
+                                        <thead className="bg-pink-100 text-pink-800">
+                                            <tr>
+                                                <th className="p-3 rounded-tl-xl text-left">วิชา</th><th>ชื่องาน</th><th>รายละเอียด</th><th>ไฟล์แนบ</th><th>ลิงก์งาน</th><th>ห้อง</th><th className="rounded-tr-xl">จัดการ</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {assignments.map(a => (
+                                                <tr key={a.assignmentId} className="border-b border-gray-100 hover:bg-pink-50">
+                                                    <td className="p-3 font-medium text-pink-600">{a.subject}</td>
+                                                    <td className="p-3 font-bold">{a.title}</td>
+                                                    <td className="p-3 text-gray-600 max-w-xs truncate">{a.description}</td>
+                                                    <td className="p-3">{a.fileUrl ? <a href={a.fileUrl} target="_blank" rel="noreferrer" className="text-blue-500 hover:text-blue-700" title="ดาวน์โหลดไฟล์"><i className="fas fa-file-download"></i></a> : '-'}</td>
+                                                    <td className="p-3">{a.linkUrl ? <a href={a.linkUrl} target="_blank" rel="noreferrer" className="text-purple-500 hover:text-purple-700" title="เปิดลิงก์"><i className="fas fa-link"></i></a> : '-'}</td>
+                                                    <td className="p-3">{a.rooms.join(', ')}</td>
+                                                    <td className="p-3 flex gap-2">
+                                                        <button onClick={() => startEditAssignment(a)} className="text-yellow-500 bg-yellow-100 p-2 rounded-lg"><i className="fas fa-edit"></i></button>
+                                                        <button onClick={() => handleDelete('งาน', a.rowIndex)} className="text-red-500 bg-red-100 p-2 rounded-lg"><i className="fas fa-trash"></i></button>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* --- Grading --- */}
+                        {activeTab === 'grading' && (
+                            <div className="max-w-6xl mx-auto space-y-6">
+                                <h2 className="text-2xl md:text-3xl font-bold text-gray-800">ตรวจงานนักเรียน</h2>
+
+                                <div className="card-pastel p-4 rounded-3xl shadow-lg flex flex-wrap gap-4 items-center">
+                                    <div className="flex items-center gap-2"><i className="fas fa-filter text-purple-500"></i><span className="font-bold text-gray-600">ตัวกรอง:</span></div>
+                                    <select className="p-2 rounded-xl border border-purple-200 focus:outline-none focus:border-purple-400 bg-white" value={gradingFilterAssignment} onChange={e => setGradingFilterAssignment(e.target.value)}>
+                                        <option value="">-- ทุกงานที่สั่ง --</option>
+                                        {assignments.map(a => <option key={a.assignmentId} value={a.assignmentId}>{a.title} ({a.subject})</option>)}
+                                    </select>
+                                    <select className={`p-2 rounded-xl border focus:outline-none bg-white font-bold ${gradingFilterStatus === 'รอตรวจ' ? 'border-yellow-400 text-yellow-700' : 'border-purple-200'}`} value={gradingFilterStatus} onChange={e => setGradingFilterStatus(e.target.value)}>
+                                        <option value="">-- ทุกสถานะ --</option>
+                                        <option value="รอตรวจ">รอตรวจ ({countStatus('รอตรวจ')})</option>
+                                        <option value="ตรวจแล้ว">ตรวจแล้ว ({countStatus('ตรวจแล้ว')})</option>
+                                        <option value="ให้ส่งใหม่">ให้ส่งใหม่ ({countStatus('ให้ส่งใหม่')})</option>
+                                    </select>
+                                    <select className="p-2 rounded-xl border border-purple-200 focus:outline-none focus:border-purple-400 bg-white" value={gradingFilterRoom} onChange={e => setGradingFilterRoom(e.target.value)}>
+                                        <option value="">-- ทุกห้องเรียน --</option>
+                                        {uniqueRooms.map(r => <option key={r} value={r}>ห้อง {r}</option>)}
+                                    </select>
+                                </div>
+
+                                <div className="card-pastel rounded-3xl shadow-lg overflow-x-auto">
+                                    <table className="w-full min-w-[640px] text-left bg-white/50">
+                                        <thead className="bg-green-100 text-green-800">
+                                            <tr>
+                                                <th className="p-4">งาน/นักเรียน</th><th className="p-4">ไฟล์ส่ง</th><th className="p-4">ลิงก์งาน</th><th className="p-4">สถานะ</th><th className="p-4 text-right">คะแนน</th><th className="p-4">จัดการ</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {filteredSubmissions.length > 0 ? filteredSubmissions.map(sub => (
+                                                <React.Fragment key={sub.rowIndex}>
+                                                    <tr className={`border-b border-gray-100 hover:bg-white`}>
+                                                        <td className="p-4">
+                                                            <div className="font-bold text-gray-800">{getAssignmentTitle(sub.assignmentId)}</div>
+                                                            <div className="text-sm text-gray-500 flex flex-col">
+                                                                <span><i className="fas fa-user-circle"></i> {sub.studentName}</span>
+                                                                <span className="text-xs text-purple-500">ห้อง {getStudentRoom(sub.studentId)}</span>
+                                                            </div>
+                                                        </td>
+                                                        <td className="p-4">
+                                                            {(sub.fileUrl && sub.fileUrl.includes('drive.google.com'))
+                                                                ? <a href={sub.fileUrl} target="_blank" rel="noreferrer" className="text-blue-500 hover:underline flex items-center gap-1 font-bold"><i className="fas fa-file-pdf"></i> ไฟล์แนบ</a>
+                                                                : '-'}
+                                                            {sub.description && <div className="text-xs text-gray-400 mt-1">"{sub.description}"</div>}
+                                                        </td>
+                                                        <td className="p-4">
+                                                            {(sub.fileUrl && !sub.fileUrl.includes('drive.google.com'))
+                                                                ? <a href={sub.fileUrl} target="_blank" rel="noreferrer" className="text-purple-500 hover:text-purple-700 underline text-sm block max-w-[200px] truncate" title={sub.fileUrl}><i className="fas fa-link mr-1"></i> {sub.fileUrl}</a>
+                                                                : '-'}
+                                                        </td>
+                                                        <td className="p-4"><span className={`px-2 py-1 rounded-full text-xs font-bold ${sub.status === 'ตรวจแล้ว' ? 'bg-green-200 text-green-700' : sub.status === 'ให้ส่งใหม่' ? 'bg-orange-200 text-orange-700' : 'bg-yellow-200 text-yellow-700'}`}>{sub.status}</span>{sub.annotatedUrl && <a href={sub.annotatedUrl} target="_blank" rel="noreferrer" className="block text-xs text-blue-500 underline mt-1">ไฟล์ที่เขียนแล้ว</a>}</td>
+                                                        <td className="p-4 text-right font-bold">{sub.score === '' || sub.score === undefined ? '-' : sub.score}</td>
+                                                        <td className="p-4 flex gap-2">
+                                                            <Button color="blue" onClick={() => setGradingSub(sub)} className="text-xs px-2 py-1 h-8">ตรวจ</Button>
+                                                            <Button color="orange" onClick={() => handleRejectSubmission(sub)} className="text-xs px-2 py-1 h-8" title="ให้ส่งใหม่ (นักเรียนจะเห็นแจ้งเตือนในหน้างาน)">ให้ส่งใหม่</Button>
+                                                        </td>
+                                                    </tr>
+                                                </React.Fragment>
+                                            )) : (
+                                                <tr><td colSpan="6" className="p-8 text-center text-gray-400">ไม่พบงานที่ส่งเข้ามา หรือไม่ตรงกับเงื่อนไขการกรอง</td></tr>
+                                            )}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* --- Downloads --- */}
+                        {activeTab === 'downloads' && (
+                            <div className="max-w-4xl mx-auto space-y-6">
+                                <h2 className="text-2xl md:text-3xl font-bold text-gray-800">ดาวน์โหลดคะแนน</h2>
+                                <div className="card-pastel p-5 md:p-8 rounded-3xl shadow-lg flex flex-col items-center justify-center space-y-6 text-center">
+                                    <div className="w-24 h-24 bg-green-100 rounded-full flex items-center justify-center mb-2 shadow-inner">
+                                        <i className="fas fa-file-excel text-5xl text-green-600"></i>
+                                    </div>
+                                    <h3 className="text-xl font-bold text-gray-700">ส่งออกคะแนนเป็นไฟล์ Excel</h3>
+                                    <p className="text-gray-500 max-w-md">เลือกห้องเรียนที่ต้องการ ระบบจะรวบรวมคะแนนจากทุกงานของห้องนั้นๆ ให้อัตโนมัติ</p>
+                                    <div className="w-full max-w-sm space-y-4">
+                                        <select className="w-full p-3 rounded-xl border-2 border-gray-200 bg-white focus:border-green-400 outline-none text-center" value={downloadRoom} onChange={e => setDownloadRoom(e.target.value)}>
+                                            <option value="">-- เลือกห้องเรียน --</option>
+                                            {uniqueRooms.map(r => <option key={r} value={r}>ห้อง {r}</option>)}
+                                        </select>
+                                        <Button color="green" onClick={handleDownloadScore} className="w-full py-3 text-lg">
+                                            <i className="fas fa-download mr-2"></i> ดาวน์โหลด (.xlsx)
+                                        </Button>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                </div>
+            );
+        };
+
+        const App = () => {
+            const [user, setUser] = React.useState(null);
+            const handleLogin = (u) => setUser({ ...u, role: u.status === 'success-teacher' ? 'teacher' : 'student' });
+            const handleLogout = () => { authToken = ''; setUser(null); };
+            if (!user) return <Login onLogin={handleLogin} />;
+            return user.role === 'teacher'
+                ? <TeacherDashboard user={user} onLogout={handleLogout} />
+                : <StudentDashboard user={user} onLogout={handleLogout} />;
+        };
+
+        ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+    </script>
+</body>
+</html>
